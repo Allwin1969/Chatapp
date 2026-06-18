@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8" />
+    <title>WebSocket Chat</title>
+    <style>
+        body { font-family: Arial, sans-serif; width: 700px; margin: 20px auto; background: #f5f5f5; }
+        h2 { text-align: center; }
+        .current-user { text-align: center; margin-bottom: 10px; font-weight: bold; color: #0d6efd; }
+
+        #chat-box {
+            height: 450px; border: 1px solid #ccc; background: white;
+            padding: 15px; overflow-y: auto; display: flex;
+            flex-direction: column; border-radius: 10px;
+        }
+
+        .message { max-width: 70%; padding: 10px 15px; margin: 8px; border-radius: 15px; word-wrap: break-word; position: relative; }
+        .sent { background: #0d6efd; color: white; margin-left: auto; text-align: right; }
+        .received { background: #e9ecef; color: black; margin-right: auto; }
+        .username { font-size: 12px; font-weight: bold; margin-bottom: 5px; }
+        .msg-time { font-size: 11px; opacity: 0.7; margin-top: 4px; }
+        .edited-tag { font-size: 11px; opacity: 0.7; font-style: italic; }
+
+        /* deleted */
+        .message.deleted { background: transparent !important; border: 1px solid #ccc; color: #999 !important; font-style: italic; }
+
+        /* reply quote inside bubble */
+        .reply-quote {
+            background: rgba(0,0,0,0.1); border-left: 3px solid #fff;
+            border-radius: 4px; padding: 5px 8px; margin-bottom: 6px;
+            font-size: 12px; cursor: pointer;
+        }
+        .sent .reply-quote { border-left-color: rgba(255,255,255,0.6); }
+        .received .reply-quote { border-left-color: #0d6efd; }
+        .reply-quote .rq-name { font-weight: bold; margin-bottom: 2px; }
+        .reply-quote .rq-text { opacity: 0.8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        /* action buttons shown on hover */
+        .msg-actions { display: none; position: absolute; top: -28px; right: 0; background: white; border: 1px solid #ddd; border-radius: 6px; padding: 2px 4px; gap: 2px; white-space: nowrap; }
+        .sent .msg-actions { right: 0; }
+        .received .msg-actions { left: 0; right: auto; }
+        .message:hover .msg-actions { display: flex; }
+        .msg-actions button { background: none; border: none; cursor: pointer; font-size: 13px; padding: 2px 5px; border-radius: 4px; }
+        .msg-actions button:hover { background: #f0f0f0; }
+
+        /* reply bar */
+        #reply-bar { display: none; background: #e8f0fe; border-left: 3px solid #0d6efd; padding: 8px 12px; margin-top: 8px; border-radius: 4px; align-items: center; gap: 8px; }
+        #reply-bar.active { display: flex; }
+        #reply-bar .rb-info { flex: 1; }
+        #reply-bar .rb-name { font-size: 12px; font-weight: bold; color: #0d6efd; }
+        #reply-bar .rb-text { font-size: 12px; color: #555; }
+        #reply-bar button { background: none; border: none; cursor: pointer; font-size: 16px; color: #888; }
+
+        /* edit bar */
+        #edit-bar { display: none; background: #fff8e1; border-left: 3px solid #ffc107; padding: 8px 12px; margin-top: 8px; border-radius: 4px; align-items: center; gap: 8px; }
+        #edit-bar.active { display: flex; }
+        #edit-bar .eb-info { flex: 1; font-size: 12px; color: #555; }
+        #edit-bar .eb-info strong { color: #856404; }
+        #edit-bar button { background: none; border: none; cursor: pointer; font-size: 16px; color: #888; }
+
+        .input-area { margin-top: 10px; display: flex; gap: 10px; }
+        input[type=text] { flex: 1; padding: 10px; font-size: 16px; border: 1px solid #ccc; border-radius: 5px; }
+        .send-btn { padding: 10px 20px; border: none; cursor: pointer; background: #0d6efd; color: white; border-radius: 5px; }
+        .send-btn:hover { background: #0b5ed7; }
+
+        .system-msg { text-align: center; color: #888; font-size: 12px; margin: 4px 0; }
+    </style>
+</head>
+<body>
+
+<h2>WebSocket Chat</h2>
+<div class="current-user">Logged in as: {{ username }}</div>
+
+<div id="chat-box"></div>
+
+<div id="reply-bar">
+    <div class="rb-info">
+        <div class="rb-name" id="rb-name"></div>
+        <div class="rb-text" id="rb-text"></div>
+    </div>
+    <button onclick="cancelReply()">✕</button>
+</div>
+
+<div id="edit-bar">
+    <div class="eb-info">✏️ <strong>Editing:</strong> <span id="eb-original"></span></div>
+    <button onclick="cancelEdit()">✕</button>
+</div>
+
+<div class="input-area">
+    <input type="text" id="message" placeholder="Type a message..." />
+    <button class="send-btn" onclick="sendMessage()">Send</button>
+</div>
+
+<script>
+    const username = "{{ username }}";
+    let replyToId = null;
+    let editingId = null;
+
+    const socket = new WebSocket("ws://127.0.0.1:8000/ws/chat/");
+
+    socket.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        console.log("data",data)
+        if (data.type === "chat_message") {
+            data.id ? appendMessage(data) : appendSystem(data.message);
+        } else if (data.type === "edit_message") {
+            updateMessage(data.id, data.message);
+        } else if (data.type === "delete_message") {
+            markDeleted(data.id);
+        }
+    };
+
+    socket.onopen = () => appendSystem("Connected ✓");
+    socket.onclose = () => appendSystem("Disconnected");
+
+    // ── Render ──────────────────────────────────────────────────
+
+    function appendMessage(data) {
+        const chatBox = document.getElementById("chat-box");
+        const isSent = data.username === username;
+        const div = document.createElement("div");
+        div.className = `message ${isSent ? "sent" : "received"}${data.is_deleted ? " deleted" : ""}`;
+        div.id = `msg-${data.id}`;
+        div.innerHTML = buildHTML(data, isSent);
+        chatBox.appendChild(div);
+        chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    function buildHTML(data, isSent) {
+        if (data.is_deleted) {
+            return `<div>🚫 This message was deleted</div>`;
+        }
+
+        const replyHTML = data.reply_to ? `
+            <div class="reply-quote" onclick="scrollToMsg(${data.reply_to.id})">
+                <div class="rq-name">${esc(data.reply_to.username)}</div>
+                <div class="rq-text">${esc(data.reply_to.message)}</div>
+            </div>` : "";
+
+        const actionsHTML = `
+            <div class="msg-actions">
+                <button onclick="startReply(${data.id})" title="Reply">↩</button>
+                ${isSent ? `
+                <button onclick="startEdit(${data.id})" title="Edit">✏️</button>
+                <button onclick="deleteMsg(${data.id})" title="Delete">🗑</button>` : ""}
+            </div>`;
+
+        const metaHTML = `
+            <div class="msg-time">
+                ${data.is_edited ? `<span class="edited-tag">edited · </span>` : ""}
+                ${data.timestamp || ""}
+            </div>`;
+
+        return `
+            ${!isSent ? `<div class="username">${esc(data.username)}</div>` : ""}
+            ${actionsHTML}
+            ${replyHTML}
+            <div class="msg-text">${esc(data.message)}</div>
+            ${metaHTML}`;
+    }
+
+    function updateMessage(id, newText) {
+        const div = document.getElementById(`msg-${id}`);
+        if (!div) return;
+        const t = div.querySelector(".msg-text");
+        if (t) t.textContent = newText;
+        const meta = div.querySelector(".msg-time");
+        if (meta && !meta.querySelector(".edited-tag")) {
+            meta.insertAdjacentHTML("afterbegin", `<span class="edited-tag">edited · </span>`);
+        }
+    }
+
+    function markDeleted(id) {
+        const div = document.getElementById(`msg-${id}`);
+        if (!div) return;
+        div.classList.add("deleted");
+        div.innerHTML = `<div>🚫 This message was deleted</div>`;
+    }
+
+    function scrollToMsg(id) {
+        const el = document.getElementById(`msg-${id}`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.style.outline = "2px solid #0d6efd";
+        setTimeout(() => el.style.outline = "", 1200);
+    }
+
+    function appendSystem(text) {
+        const chatBox = document.getElementById("chat-box");
+        chatBox.innerHTML += `<div class="system-msg">${text}</div>`;
+        chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    // ── Actions ─────────────────────────────────────────────────
+
+    function startReply(id) {
+        const div = document.getElementById(`msg-${id}`);
+        const nameEl = div.querySelector(".username");
+        const textEl = div.querySelector(".msg-text");
+        replyToId = id;
+        document.getElementById("rb-name").textContent = nameEl ? nameEl.textContent : username;
+        document.getElementById("rb-text").textContent = textEl ? textEl.textContent : "";
+        document.getElementById("reply-bar").classList.add("active");
+        document.getElementById("message").focus();
+    }
+
+    function startEdit(id) {
+        const div = document.getElementById(`msg-${id}`);
+        const textEl = div.querySelector(".msg-text");
+        if (!textEl) return;
+        editingId = id;
+        document.getElementById("eb-original").textContent = textEl.textContent;
+        document.getElementById("edit-bar").classList.add("active");
+        const inp = document.getElementById("message");
+        inp.value = textEl.textContent;
+        inp.focus();
+    }
+
+    function deleteMsg(id) {
+        if (!confirm("Delete this message?")) return;
+        socket.send(JSON.stringify({ action: "delete", id, username }));
+    }
+
+    function cancelReply() {
+        replyToId = null;
+        document.getElementById("reply-bar").classList.remove("active");
+    }
+
+    function cancelEdit() {
+        editingId = null;
+        document.getElementById("edit-bar").classList.remove("active");
+        document.getElementById("message").value = "";
+    }
+
+    function sendMessage() {
+        const inp = document.getElementById("message");
+        const text = inp.value.trim();
+        if (!text) return;
+
+        if (editingId !== null) {
+            socket.send(JSON.stringify({ action: "edit", id: editingId, username, message: text }));
+            cancelEdit();
+        } else {
+            socket.send(JSON.stringify({ action: "send", username, message: text, reply_to_id: replyToId }));
+            cancelReply();
+        }
+        inp.value = "";
+    }
+
+    document.getElementById("message").addEventListener("keypress", (e) => {
+        if (e.key === "Enter") sendMessage();
+    });
+
+    function esc(str) {
+        return String(str).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+</script>
+
+</body>
+</html>
